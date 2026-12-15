@@ -217,4 +217,16 @@ public class POSMessageGeneratorTest {
         }
     }
 
+    /**
+     * "31 C3 31" มี "1c" คร่อม 2 byte ต้องไม่ถูกมองเป็น Field Separator
+     */
+    @Test
+    public void testFieldSeparatorIsMatchedOnByteBoundary() {
+        System.out.println("fieldSeparatorIsMatchedOnByteBoundary");
+        byte[] response = FrameParserTest.response("02", new byte[]{0x31, (byte) 0xC3, 0x31});
+        List<LinkedHashMap<String, String>> datas = (List<LinkedHashMap<String, String>>) POSMessageGenerator
+                .getReponseMessageObject(HexConverter.bytesToHex(response)).get("datas");
+        assertEquals(1, datas.size());
+        assertNull(datas.get(0).get("error"));
+    }
 }
