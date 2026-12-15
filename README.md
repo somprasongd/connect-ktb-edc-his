@@ -34,3 +34,21 @@ Code No. | Details
 26  | รายการยกเลิก
 50  | รายการโอนยอด
 92  | รายการพิมพ์สลิปซ้ำ
+
+## การรับส่งข้อมูลกับ EDC
+
+- ข้อความจาก EDC จะถูกตรวจ LENGTH, ETX และ LRC ก่อนส่ง ACK (`06h`) กลับ ถ้าไม่ผ่านจะไม่ส่ง ACK และไม่แจ้ง observer เพื่อให้ EDC ส่งซ้ำ
+- ทุกคำสั่ง `send...` คืนทันทีโดยไม่รอ ACK ถ้าไม่ได้ ACK ภายใน 3 วินาทีจะส่งข้อความเดิมซ้ำ รวมสูงสุด 3 รอบ
+- ถ้าครบทุกรอบแล้วยังไม่ได้ ACK จะแจ้ง observer ด้วย `error` โดยเรียกจาก thread อื่น (ถ้าอัปเดตหน้าจอ Swing ให้ใช้ `SwingUtilities.invokeLater`)
+
+```java
+EDCConnect edc = new EDCConnect();
+edc.setAckTimeoutMillis(3000); // เวลารอ ACK ต่อรอบ
+edc.setMaxSendAttempts(3);     // รวมรอบแรก, 1 = ไม่ส่งซ้ำ
+edc.addNotifyObserver((source, message) -> {
+    Map<?, ?> response = (Map<?, ?>) message;
+    if (EDCConnect.ERROR_NO_ACK.equals(response.get("error"))) {
+        // EDC ไม่ตอบรับ ให้แจ้งผู้ใช้
+    }
+});
+```

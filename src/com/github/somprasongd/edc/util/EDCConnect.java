@@ -29,14 +29,64 @@ public class EDCConnect implements Observer {
 
     private static final Logger LOG = Logger.getLogger(EDCConnect.class.getName());
 
+    /**
+     * เวลาที่รอ ACK จาก EDC ต่อการส่ง 1 รอบ (spec ไม่ได้กำหนดค่า)
+     */
+    public static final long DEFAULT_ACK_TIMEOUT_MILLIS = 3000;
+
+    /**
+     * จำนวนรอบสูงสุดที่ส่ง request เดิม รวมรอบแรก ตาม spec
+     */
+    public static final int DEFAULT_MAX_SEND_ATTEMPTS = 3;
+
+    /**
+     * ค่าของ key "error" ที่ notify observer เมื่อส่งครบทุกรอบแล้วไม่ได้ ACK
+     */
+    public static final String ERROR_NO_ACK = "No acknowledge from EDC";
+
     private final OReaderAgency oReaderAgency = new OReaderAgency();
     private final ONotifyAgency oNotifyAgency = new ONotifyAgency();
+
+    private final RequestSender requestSender = new RequestSender(new RequestSender.Transport() {
+        @Override
+        public void write(byte[] data) {
+            EDCConnect.this.write(data);
+        }
+
+        @Override
+        public void onNoAck() {
+            LinkedHashMap<String, Object> error = new LinkedHashMap<String, Object>();
+            error.put("error", ERROR_NO_ACK);
+            oNotifyAgency.sendEDCMessage(error);
+        }
+    });
+    private final Object writeLock = new Object();
 
     public EDCConnect() {
         oReaderAgency.addObserver(this);
     }
 
-    private SerialPort serialPort;
+    private volatile SerialPort serialPort;
+
+    /**
+     * @param millis เวลาที่รอ ACK ต่อการส่ง 1 รอบ
+     */
+    public void setAckTimeoutMillis(long millis) {
+        if (millis <= 0) {
+            throw new IllegalArgumentException("ACK timeout must be positive");
+        }
+        requestSender.setAckTimeoutMillis(millis);
+    }
+
+    /**
+     * @param attempts จำนวนรอบที่ส่ง request เดิม รวมรอบแรก (1 = ไม่ส่งซ้ำ)
+     */
+    public void setMaxSendAttempts(int attempts) {
+        if (attempts < 1) {
+            throw new IllegalArgumentException("Send attempts must be at least 1");
+        }
+        requestSender.setMaxAttempts(attempts);
+    }
 
     public void connect(String portName) throws Exception {
         CommPortIdentifier portIdentifier = CommPortIdentifier.getPortIdentifier(portName);
@@ -50,7 +100,12 @@ public class EDCConnect implements Observer {
             throw new Exception("Error: Use serial ports only.");
         }
         this.close();
-        serialPort = (SerialPort) commPort;
+        open((SerialPort) commPort);
+    }
+
+    // แยกจาก connect เพื่อให้ test ด้วยพอร์ตจำลองได้
+    void open(SerialPort port) throws Exception {
+        serialPort = port;
         // Doc V 1.10 page 8
         serialPort.setSerialPortParams(9600, SerialPort.DATABITS_8, SerialPort.STOPBITS_1, SerialPort.PARITY_NONE);
 
@@ -61,12 +116,16 @@ public class EDCConnect implements Observer {
     }
 
     public void close() {
+        requestSender.cancel();
         if (serialPort != null) {
             serialPort.close();
         }
     }
 
     /**
+     * ส่งข้อความไปยัง EDC แล้วคืนทันทีโดยไม่รอ ACK ถ้าเป็น request (ขึ้นต้นด้วย STX)
+     * และไม่ได้ ACK จะส่งซ้ำเอง เมื่อครบทุกรอบแล้วยังไม่ได้ ACK จะ notify observer
+     * ด้วย {error: {@link #ERROR_NO_ACK}} จาก thread อื่น
      *
      * @param hexString Example 02 00 29 30 30 30 30 30 30 30 30 30 30 31 30 32
      * 36 30 30 30 1C 36 35 00 06 31 30 30 30 39 38 1C 03 18
@@ -79,10 +138,21 @@ public class EDCConnect implements Observer {
         if (serialPort == null) {
             throw new IllegalStateException("EDC is not connected");
         }
+        byte[] bs = HexConverter.hexWithSpaceToBytes(hexString);
+        if (bs[0] == FrameParser.STX) {
+            requestSender.send(bs);
+        } else {
+            write(bs);
+        }
+    }
+
+    private void write(byte[] bs) {
         try {
             OutputStream out = serialPort.getOutputStream();
-            byte[] bs = HexConverter.hexWithSpaceToBytes(hexString);
-            out.write(bs);
+            // ไม่ให้ ACK แทรกกลาง request ที่กำลังส่งซ้ำ
+            synchronized (writeLock) {
+                out.write(bs);
+            }
             out.flush();
             out.close();
         } catch (IOException ex) {
@@ -136,13 +206,25 @@ public class EDCConnect implements Observer {
     }
 
     /**
-     * Handles the input coming from the serial port. A new line character is
-     * treated as the end of a block in this example.
+     * Handles the input coming from the serial port. Messages are framed by
+     * {@link FrameParser}, so one event may carry part of a message or several.
      */
     private class SerialReader implements SerialPortEventListener {
 
         private final InputStream in;
-        private final byte[] buffer = new byte[1024];
+        private final FrameParser parser = new FrameParser(new FrameParser.Listener() {
+            @Override
+            public void onAck() {
+                requestSender.cancel();
+            }
+
+            @Override
+            public void onFrame(byte[] frame) {
+                // EDC ตอบแล้ว แปลว่าได้รับ request แม้ ACK จะหายไป
+                requestSender.cancel();
+                oReaderAgency.setRetrieveEDCMessage(HexConverter.bytesToHex(frame));
+            }
+        });
 
         public SerialReader(InputStream in) {
             this.in = in;
@@ -152,18 +234,10 @@ public class EDCConnect implements Observer {
         public void serialEvent(SerialPortEvent arg0) {
             int data;
             try {
-                int len = 0;
+                // -1 คือ buffer ว่างชั่วคราว ไม่ใช่จบข้อความ
                 while ((data = in.read()) > -1) {
-                    if (data == '\n') {
-                        break;
-                    }
-                    buffer[len++] = (byte) data;
+                    parser.accept((byte) data);
                 }
-                String hex = HexConverter.asciiToHexWithSpace(new String(buffer, 0, len));
-                if (!hex.equals("06")) {
-                    oReaderAgency.setRetrieveEDCMessage(hex);
-                }
-
             } catch (IOException e) {
                 LOG.log(Level.SEVERE, e.getMessage(), e);
             }

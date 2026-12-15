@@ -247,7 +247,7 @@ public class POSMessageGenerator {
             lhm.put("FieldSeparator", H_FieldSeparator);
 
             String F_Data = txtMsgPOS.substring(42, (txtMsgPOS.length() - 46) + 42);
-            String[] F_Datas = F_Data.toLowerCase().split("1c");
+            String[] F_Datas = splitFields(F_Data);
             List<LinkedHashMap<String, String>> fieldDatas = new ArrayList<LinkedHashMap<String, String>>();
             for (String fieldData : F_Datas) {
                 LinkedHashMap<String, String> lhm1 = new LinkedHashMap<String, String>();
@@ -287,10 +287,6 @@ public class POSMessageGenerator {
         LinkedHashMap<String, Object> lhm = new LinkedHashMap<String, Object>();
         try {
             String txtMsgPOS = messagePOS.trim().replace(" ", "");
-            // latest version (24/05/2024) of edc at ladyao hospital send message start with 06
-            if (txtMsgPOS.startsWith("06")) {
-                txtMsgPOS = txtMsgPOS.substring(2);
-            }
 
             String H_ReqRespIndcstor = HexConverter.hexToASCII(txtMsgPOS.substring(28, 30));
             if (!"1".equals(H_ReqRespIndcstor)) {
@@ -302,7 +298,7 @@ public class POSMessageGenerator {
             lhm.put("reponse_code", HexConverter.hexToASCII(H_RespCode));
 
             String F_Data = txtMsgPOS.substring(42, (txtMsgPOS.length() - 46) + 42);
-            String[] F_Datas = F_Data.toLowerCase().split("1c");
+            String[] F_Datas = splitFields(F_Data);
             List<LinkedHashMap<String, String>> fieldDatas = new ArrayList<LinkedHashMap<String, String>>();
             for (String fdText : F_Datas) {
                 LinkedHashMap<String, String> lhm1 = new LinkedHashMap<String, String>();
@@ -320,6 +316,19 @@ public class POSMessageGenerator {
             LOG.log(Level.SEVERE, ex.getMessage(), ex);
         }
         return lhm;
+    }
+
+    /**
+     * แยก field ด้วย Field Separator (1Ch) โดยดูทีละ byte เพราะ split("1c") บน hex
+     * จะตัดกลาง byte เช่น "31 c3" ได้
+     */
+    private static String[] splitFields(String hex) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i + 2 <= hex.length(); i += 2) {
+            String b = hex.substring(i, i + 2).toLowerCase();
+            sb.append(b.equals("1c") ? "|" : b);
+        }
+        return sb.toString().split("\\|");
     }
 
     public static String getFieldData(List<LinkedHashMap<String, String>> fieldDatas, String fieldType) {
